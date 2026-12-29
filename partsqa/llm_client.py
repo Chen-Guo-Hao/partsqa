@@ -70,10 +70,16 @@ class LLMError(RuntimeError):
     """模型呼叫失敗（清楚回報原因，不假裝成功）。"""
 
 
-def make_client(s: Settings):
-    """建立 SDK 客戶端；無金鑰時拋出 LLMError。"""
+def make_client(s: Settings, api_key: str | None = None):
+    """建立 SDK 客戶端；無金鑰時拋出 LLMError。
+
+    api_key：使用者在介面上自行輸入的金鑰（只存在該使用者的工作階段）。一律連到 Anthropic 官方端點，
+    不使用伺服器設定的 PQA_LLM_BASE_URL，避免把使用者的金鑰送到其他端點。
+    """
     if s.use_mock_llm:
         return MockLLM()
+    if api_key:
+        return anthropic.Anthropic(api_key=api_key, timeout=s.llm_timeout_s, max_retries=s.llm_max_retries)
     if not s.has_api_key:
         raise LLMError("尚未設定 ANTHROPIC_API_KEY（請在 .env 設定），無法呼叫模型。")
     base = s.anthropic_base_url.rstrip("/")
@@ -85,6 +91,21 @@ def make_client(s: Settings):
     if base:
         kwargs["base_url"] = base
     return anthropic.Anthropic(**kwargs)
+
+
+def verify_api_key(s: Settings, api_key: str) -> None:
+    """以列出模型（不產生費用）驗證使用者金鑰；失敗時拋出 LLMError，錯誤訊息不含金鑰。"""
+    client = anthropic.Anthropic(api_key=api_key, timeout=20, max_retries=0)
+    try:
+        client.models.list(limit=1)
+    except anthropic.AuthenticationError as e:
+        raise LLMError("金鑰驗證失敗（401）：請確認金鑰是否正確、是否已停用。") from e
+    except anthropic.PermissionDeniedError as e:
+        raise LLMError("此金鑰沒有權限（403）。") from e
+    except anthropic.APIConnectionError as e:
+        raise LLMError("無法連線到 Anthropic API，請稍後再試。") from e
+    except anthropic.APIStatusError as e:
+        raise LLMError(f"金鑰驗證失敗（{e.status_code}）。") from e
 
 
 def call_messages(client, **params):

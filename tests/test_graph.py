@@ -17,9 +17,11 @@ def _agent(mini, engine, script, **env):
 
 def test_graph_structure(mini, engine):
     g = _agent(mini, engine, []).graph.get_graph()
-    assert {"policy_gate", "call_model", "run_tools", "turn_limit"} <= set(g.nodes)
+    assert {"policy_gate", "input_guard", "call_model", "run_tools", "turn_limit"} <= set(g.nodes)
     edges = {(e.source, e.target) for e in g.edges}
-    assert ("__start__", "policy_gate") in edges and ("run_tools", "call_model") in edges and ("call_model", "__end__") in edges
+    assert ("__start__", "policy_gate") in edges and ("policy_gate", "input_guard") in edges
+    assert ("input_guard", "call_model") in edges and ("input_guard", "__end__") in edges
+    assert ("run_tools", "call_model") in edges and ("call_model", "__end__") in edges
 
 
 def test_policy_gate_answers_locally_for_r5(mini, engine):

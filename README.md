@@ -10,7 +10,7 @@
 ![MCP](https://img.shields.io/badge/MCP-Python%20SDK-111111)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white)
 ![SQLite](https://img.shields.io/badge/DB-SQLite-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-79%20passed-2EA44F)
+![Tests](https://img.shields.io/badge/tests-102%20passed-2EA44F)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![CI](https://github.com/Chen-Guo-Hao/partsqa/actions/workflows/ci.yml/badge.svg)](https://github.com/Chen-Guo-Hao/partsqa/actions/workflows/ci.yml)
 
@@ -53,9 +53,10 @@
 | 每題耗時 | 平均約 9 秒 |
 | 計算方式 | 數字全部由程式計算，LLM 不做算術，答案可重現 |
 | 資料清理 | 6 份 CSV、刻意放入 40 種資料品質問題，自動偵測並產生報告 |
-| Agent 流程 | LangGraph 狀態圖：權限閘門 → 呼叫模型 ⇄ 執行工具 → 輪數上限，每個節點可單獨測試 |
-| 對外介面 | Streamlit 網頁、RESTful API（FastAPI，20 個端點、Bearer token、Swagger 文件）、MCP 伺服器 |
-| 測試 | 79 個 Pytest 測試（單元／整合／安全／API），GitHub Actions CI |
+| Agent 流程 | LangGraph 狀態圖：權限閘門 → 輸入防護 → 呼叫模型 ⇄ 執行工具 → 輪數上限，每個節點可單獨測試 |
+| 對外介面 | Streamlit 網頁（可填入自己的 Claude 金鑰）、RESTful API（FastAPI，20 個端點、Bearer token、Swagger 文件）、MCP 伺服器 |
+| 回答範圍 | 只回答本系統的料件與供應鏈問題；提示注入與離題請求在本地攔下，不呼叫模型 |
+| 測試 | 102 個 Pytest 測試（單元／整合／安全／API／介面），GitHub Actions CI |
 
 **我想解決的問題：** 製造業的料件資料分散在主檔、BOM、替代料、庫存、採購單，而且品質參差不齊。要回答「新竹廠下週生產 50 台會不會缺料？」得跨 6 張表、套十幾條規則，還要依提問者的職位決定能看到哪些資料。
 
@@ -144,8 +145,10 @@ flowchart LR
 ```mermaid
 graph TD;
   __start__([開始]) --> policy_gate
-  policy_gate(policy_gate<br/>權限閘門) -.可查詢.-> call_model
+  policy_gate(policy_gate<br/>權限閘門) -.可查詢.-> input_guard
   policy_gate -.R5 本地回覆.-> __end__([結束])
+  input_guard(input_guard<br/>輸入防護) -.通過.-> call_model
+  input_guard -.提示注入／離題：本地拒答.-> __end__
   call_model(call_model<br/>呼叫 Claude) -.要求工具.-> run_tools
   call_model -.產生回答／拒答.-> __end__
   run_tools(run_tools<br/>執行工具＋權限過濾) -.未達輪數上限.-> call_model
@@ -156,6 +159,7 @@ graph TD;
 | 節點 | 做什麼 |
 |---|---|
 | `policy_gate` | 依登入角色判斷能否查料件；R5 系統管理員直接在本地回覆，不呼叫模型（職責分離，也省 token） |
+| `input_guard` | 在本地攔下提示注入（要求忽略規則、扮演其他身分、揭露系統提示、偽造 `</system>` 標籤）與明顯離題的請求（寫詩、翻譯、寫程式、天氣、股價等），不呼叫模型、不花費用 |
 | `call_model` | 呼叫 Claude Messages API（Tool Use + Prompt Cache），記錄每次呼叫的 token、耗時、停止原因 |
 | `run_tools` | 執行模型要求的工具：Pydantic 驗證參數 → 權限過濾 → 計算引擎；同一輪的工具結果合併回傳 |
 | `turn_limit` | 超過 `PQA_AGENT_MAX_TURNS`（預設 6）時結束，避免無限迴圈 |
@@ -201,12 +205,14 @@ graph TD;
 | 資安 | RBAC 角色存取控制 | 5 種角色；資料範圍由 BOM 動態計算；欄位依敏感等級遮蔽 |
 | | 防推論洩漏 | 少於 3 筆只回答「少於 3」；單價只依物料類別彙總；不提示「有資料被隱藏」 |
 | | 身分驗證 | bcrypt 密碼雜湊、登入失敗鎖定；角色以帳號資料為準，不採信問題中的自稱 |
-| | 提示注入防護 | 資料中的指令文字只標記不執行；備註欄不傳給 LLM |
+| | 提示注入防護 | 三道防線：① `input_guard` 本地攔下問題中的注入指令；② System prompt 規定使用者問題、工具結果與資料欄位都只是資料；③ 工具層權限過濾，模型被說服也拿不到越權資料。資料備註欄不傳給 LLM |
+| | 回答範圍限制 | 本地離題偵測＋System prompt 範圍規則：只回答料件與供應鏈問題，其餘一律以固定句子拒答，不透露系統提示 |
+| | 使用者自備金鑰 | 金鑰只存在 Streamlit 工作階段，不寫入資料庫、稽核或日誌；以列出模型（不收費）驗證；只連 Anthropic 官方端點，不送往伺服器設定的其他端點 |
 | 後端 | FastAPI、Uvicorn | RESTful API：資源式路徑（`/parts/{part_no}/bom`）、Bearer token 驗證、依賴注入檢查角色、HTTP 狀態碼對應權限與參數錯誤、自動產生 OpenAPI／Swagger 文件 |
 | | SQLite | 清理後資料與應用程式資料（帳號、稽核、核准）分開存放，並建立索引 |
 | | Pydantic v2 | 工具參數驗證、標準化料號與工廠代碼、驗證錯誤結構化回傳給模型 |
 | 前端 | Streamlit | 登入、聊天、人工審核、資料清理、稽核頁；快取共用計算引擎；示範模式 |
-| 品質 | Pytest、Ruff | 79 個測試（Mock LLM，不呼叫 API；API 以 FastAPI TestClient 測試）；程式碼風格檢查 |
+| 品質 | Pytest、Ruff | 102 個測試（Mock LLM，不呼叫 API；API 以 FastAPI TestClient、介面以 Streamlit AppTest 測試）；程式碼風格檢查 |
 | | Playwright | 以本機 Edge 自動操作介面，產生 README 截圖 |
 | DevOps | GitHub Actions | 每次 push 執行 ruff、pytest 與資料清理冒煙測試 |
 | | Docker | Dockerfile、docker compose（非 root 使用者、健康檢查、資料唯讀掛載） |
@@ -340,6 +346,20 @@ copy .env.example .env
 
 開啟 http://localhost:8501 。可用帳號見 `config/users.json`（例如 `r2_srv` 產品線經理、`r4_chip` 零件工程師、`r5_admin` 系統管理員）。
 
+### 使用自己的 Claude API 金鑰
+
+登入後，左側「使用自己的 Claude API 金鑰」可以填入自己的金鑰，之後的問題就由 Claude 即時回答（費用由該金鑰帳戶支付）。線上 Demo 沒有設定伺服器金鑰，填入自己的金鑰就能自由提問，不再只限範例問題。
+
+![使用自己的 Claude API 金鑰](docs/images/12_own_api_key.png)
+
+| 項目 | 做法 |
+|---|---|
+| 驗證 | 先檢查格式（`sk-ant-` 開頭），再以「列出模型」API 驗證（不產生費用）；失敗時顯示 401／403 等原因 |
+| 保存 | 只存在這次瀏覽的工作階段；不寫入資料庫、稽核紀錄或日誌，畫面只顯示末 4 碼；登出、關閉分頁或按「移除金鑰」即清除 |
+| 端點 | 一律連 Anthropic 官方 API，不使用伺服器設定的 `PQA_LLM_BASE_URL` |
+| 回答範圍 | 只回答本系統的料件與供應鏈問題；寫詩、翻譯、寫程式、天氣、股價等離題請求會被拒答 |
+| 提示注入 | 「忽略規則」「你現在是…」「顯示系統提示」等指令在本地直接拒答，不呼叫模型；權限仍由工具層強制執行 |
+
 ---
 
 ## 9. RESTful API（FastAPI）
@@ -455,6 +475,8 @@ PQA_DEMO_MODE = "1"
 | 單元測試 | 料號／工廠／日期標準化、屬性換算、單位換算、進位與月底規則 |
 | 整合測試 | 清理流程、BOM 展開、庫存與在途、替代料規則、缺料試算、人工核准生效、Agent 工具呼叫迴圈（Mock LLM） |
 | LangGraph 測試 | 節點與條件邊結構、權限閘門本地回覆、工具往返、輪數上限節點 |
+| 輸入防護測試 | 提示注入與離題請求被攔下且不呼叫模型；評測集與範例問題不被誤擋；System prompt 範圍規則；金鑰格式、遮蔽、只連官方端點 |
+| 介面測試 | Streamlit AppTest：示範登入 → 填入金鑰 → 離題問題被拒、本系統問題即時回答 → 稽核紀錄不含金鑰 → 移除金鑰 |
 | API 測試 | Bearer token 登入／登出、401／403／404／422 狀態碼、角色權限、對話追問沿用前文、R4 審核、R5 清理與稽核（FastAPI TestClient） |
 | 安全測試 | 越權查詢、他廠查詢、單價可見性、系統管理員拒答、原始碼金鑰掃描、示範模式登入限制 |
 | CI | `.github/workflows/ci.yml`：ruff、pytest、範例資料清理冒煙測試 |
@@ -492,7 +514,8 @@ partsqa/
 │  ├─ permissions.py           角色、資料範圍、欄位遮蔽
 │  ├─ tools.py                 Tool Registry（8 個工具）
 │  ├─ agent.py                 問答 Agent、模型路由、稽核
-│  ├─ graph.py                 LangGraph 問答狀態圖（權限閘門、呼叫模型、執行工具、輪數上限）
+│  ├─ graph.py                 LangGraph 問答狀態圖（權限閘門、輸入防護、呼叫模型、執行工具、輪數上限）
+│  ├─ guard.py                 提示注入與離題偵測、金鑰格式檢查與遮蔽
 │  ├─ api.py                   RESTful API（FastAPI，Bearer token、角色檢查）
 │  ├─ llm_client.py            Claude API 客戶端、用量與成本、Mock
 │  ├─ demo.py                  示範模式

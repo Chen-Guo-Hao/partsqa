@@ -21,6 +21,8 @@ from partsqa.auth import login
 from partsqa.cleaning import run_cleaning
 from partsqa.config import get_settings
 from partsqa.domain import get_domain
+from partsqa.guard import looks_like_api_key, mask_key
+from partsqa.llm_client import LLMError, make_client, verify_api_key
 from partsqa.permissions import ROLE_NAMES, UserCtx
 from partsqa.report import write_cleaning_report
 from partsqa.service import build_engine, review_queue
@@ -42,6 +44,8 @@ def get_engine(version: int):
 
 if "engine_version" not in st.session_state:
     st.session_state.engine_version = 0
+# 使用者自行輸入的 Claude API 金鑰：只存在此瀏覽工作階段，不寫入資料庫、稽核紀錄或日誌
+USER_KEY = "user_api_key"
 store = get_store()
 DEMO = demo.is_demo()
 
@@ -76,7 +80,8 @@ if ctx is None:
     st.title(get_domain().system_name)
     if DEMO:
         st.info("示範模式：選一個角色直接登入。不同角色能看到的資料不同（例如產品線經理看不到單價、系統管理員看不到料件資料）。"
-                + ("" if settings.has_api_key else "目前未連線模型，範例問題會顯示 Claude Haiku 在評測中實際產生的回答。"),
+                + ("" if settings.has_api_key else "目前未連線模型，範例問題會顯示 Claude Haiku 在評測中實際產生的回答；"
+                   "登入後也可以在左側輸入自己的 Claude API 金鑰，自由提問。"),
                 icon=":material/science:")
         users = [u for u in store.list_users() if u["active"]]
         cols = st.columns(3)
@@ -109,9 +114,42 @@ with st.sidebar:
         st.session_state.messages = []
         st.session_state.conversation_id = uuid.uuid4().hex[:12]
         st.rerun()
+    if ctx.can_see_parts:
+        ukey = st.session_state.get(USER_KEY)
+        with st.expander("使用自己的 Claude API 金鑰", icon=":material/key:", expanded=not (ukey or settings.has_api_key)):
+            if ukey:
+                st.success(f"已套用：{mask_key(ukey)}", icon=":material/check_circle:")
+                if st.button("移除金鑰", icon=":material/key_off:", width="stretch"):
+                    st.session_state.pop(USER_KEY, None)
+                    store.audit(username=ctx.username, role=ctx.role, event="user_api_key_removed")
+                    st.rerun()
+            else:
+                with st.form("api_key_form", clear_on_submit=True, border=False):
+                    key_in = st.text_input("Claude API 金鑰", type="password", placeholder="sk-ant-...", autocomplete="off")
+                    submitted_key = st.form_submit_button("驗證並套用", icon=":material/vpn_key:", width="stretch")
+                if submitted_key:
+                    key_in = (key_in or "").strip()
+                    if not looks_like_api_key(key_in):
+                        st.error("格式不正確：Anthropic API 金鑰以 sk-ant- 開頭。")
+                    else:
+                        try:
+                            with st.spinner("驗證中"):
+                                verify_api_key(settings, key_in)
+                        except LLMError as e:
+                            st.error(str(e))
+                        else:
+                            st.session_state[USER_KEY] = key_in
+                            # 稽核只記錄「有套用金鑰」這件事，不記錄金鑰本身
+                            store.audit(username=ctx.username, role=ctx.role, event="user_api_key_set")
+                            st.rerun()
+            st.caption("金鑰只保存在這次瀏覽的工作階段，不寫入資料庫、稽核紀錄或日誌，登出或關閉分頁即清除；"
+                       "費用由您的金鑰帳戶支付。模型只回答本系統的料件與供應鏈問題。")
     if DEMO:
-        st.caption("示範模式" + ("（即時呼叫模型，每次登入最多 " + str(demo.max_live_questions()) + " 題）"
-                                 if settings.has_api_key else "（重播評測回答，不呼叫模型）"))
+        if st.session_state.get(USER_KEY):
+            st.caption("示範模式（使用您的金鑰即時回答）")
+        else:
+            st.caption("示範模式" + ("（即時呼叫模型，每次登入最多 " + str(demo.max_live_questions()) + " 題）"
+                                     if settings.has_api_key else "（重播評測回答，不呼叫模型）"))
     if st.button("登出", icon=":material/logout:", width="stretch"):
         store.audit(username=ctx.username, role=ctx.role, event="logout")
         st.session_state.clear()
@@ -132,7 +170,9 @@ if view == "問答機器人":
     if engine is None:
         st.warning("尚未產生清理後資料，請由系統管理員（R5）執行資料清理。")
         st.stop()
-    agent = QAAgent(engine, store, settings)
+    ukey = st.session_state.get(USER_KEY)
+    # 有使用者金鑰時以該金鑰呼叫 Anthropic 官方 API；否則使用伺服器設定
+    agent = QAAgent(engine, store, settings, client=make_client(settings, api_key=ukey) if ukey else None)
     for m in st.session_state.messages:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
@@ -150,7 +190,7 @@ if view == "問答機器人":
         with st.chat_message("user"):
             st.markdown(prompt)
         with st.chat_message("assistant"):
-            replay = DEMO and not settings.has_api_key
+            replay = DEMO and not settings.has_api_key and not ukey
             if replay:
                 rec = demo.replay_answer(ctx.username, prompt)
                 if rec:
@@ -159,11 +199,12 @@ if view == "問答機器人":
                     st.caption(f"示範重播：{rec['model']} 於評測中實際產生的回答（未經修改）｜ tokens 輸入 {rec['input_tokens']:,}／輸出 "
                                f"{rec['output_tokens']:,} ｜ 工具呼叫 {rec['tool_calls']} 次 ｜ {rec['latency_s']} 秒")
                 else:
-                    answer = "示範模式目前未連線模型，只能重播範例問題的回答。請從上方「範例問題」選擇，或於自行部署時設定 ANTHROPIC_API_KEY。"
+                    answer = ("示範模式目前未連線模型，只能重播範例問題的回答。請從上方「範例問題」選擇，"
+                              "或在左側「使用自己的 Claude API 金鑰」輸入金鑰後自由提問。")
                     st.markdown(answer)
                 store.audit(username=ctx.username, role=ctx.role, event="demo_replay", question=prompt,
                             conversation_id=st.session_state.conversation_id)
-            elif DEMO and st.session_state.get("live_count", 0) >= demo.max_live_questions():
+            elif DEMO and not ukey and st.session_state.get("live_count", 0) >= demo.max_live_questions():
                 answer = f"示範模式每次登入最多提問 {demo.max_live_questions()} 題，請登出後重新登入。"
                 st.markdown(answer)
             else:
@@ -176,8 +217,11 @@ if view == "問答機器人":
                     status.update(label=f"完成：{len(res.tool_logs)} 次查詢，{res.latency_ms / 1000:.1f} 秒", state="complete")
                 answer = res.answer
                 st.markdown(answer)
-                st.caption(f"trace {res.trace_id} ｜ 模型 {res.model} ｜ tokens 輸入 {res.usage.total_input:,}／輸出 "
-                           f"{res.usage.output_tokens:,} ｜ US$ {res.usage.cost_usd:.4f}")
+                if res.guard_blocked:
+                    st.caption(f"trace {res.trace_id} ｜ 已在本地攔下，未呼叫模型、未產生費用")
+                else:
+                    st.caption(f"trace {res.trace_id} ｜ 模型 {res.model}{'（您的金鑰）' if ukey else ''} ｜ tokens 輸入 "
+                               f"{res.usage.total_input:,}／輸出 {res.usage.output_tokens:,} ｜ US$ {res.usage.cost_usd:.4f}")
         st.session_state.messages += [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
 
 # ---------------------------------------------------------------- R4 人工審核

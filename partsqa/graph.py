@@ -2,12 +2,14 @@
 
 節點：
 - policy_gate：依登入角色決定是否可以查詢料件資料；R5 系統管理員在本地直接回覆，不呼叫模型。
+- input_guard：在本地攔下提示注入（要求忽略規則、扮演其他身分、揭露系統提示）與明顯離題的請求，不呼叫模型。
 - call_model：呼叫 Claude（Messages API + Tool Use + prompt cache），記錄 token 與耗時。
 - run_tools：執行模型要求的查詢工具（工具層負責參數驗證、權限過濾與計算）。
 - turn_limit：超過最大查詢輪數時結束並提示拆小問題。
 
 條件邊：
-- policy_gate → call_model（可查詢）／END（本地回覆）
+- policy_gate → input_guard（可查詢）／END（本地回覆）
+- input_guard → call_model（通過）／END（本地拒答）
 - call_model → run_tools（模型要求工具）／END（已產生回答、拒答或截斷）
 - run_tools → call_model（尚未達輪數上限）／turn_limit
 
@@ -24,6 +26,7 @@ from typing import TYPE_CHECKING, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
+from .guard import check_question
 from .llm_client import call_messages
 from .tools import ToolEnv, run_tool
 
@@ -54,6 +57,16 @@ def build_qa_graph(agent: QAAgent):
         if not rt["ctx"].can_see_parts:
             rt["res"].model = "local-policy"
             return {"answer": R5_ANSWER, "ok": True}
+        return {}
+
+    def input_guard(state: QAState, config: RunnableConfig) -> QAState:
+        # 本地攔下提示注入與明顯離題的請求，不呼叫模型
+        refusal = check_question(state["messages"][-1]["content"])
+        if refusal:
+            rt = _rt(config)
+            rt["res"].model = "local-guard"
+            rt["res"].guard_blocked = True
+            return {"answer": refusal, "ok": True}
         return {}
 
     def call_model(state: QAState, config: RunnableConfig) -> QAState:
@@ -102,6 +115,9 @@ def build_qa_graph(agent: QAAgent):
         return {"answer": MAX_TURNS_ANSWER, "ok": False}
 
     def after_policy(state: QAState) -> str:
+        return END if state.get("answer") else "input_guard"
+
+    def after_guard(state: QAState) -> str:
         return END if state.get("answer") else "call_model"
 
     def after_model(state: QAState) -> str:
@@ -112,11 +128,13 @@ def build_qa_graph(agent: QAAgent):
 
     g = StateGraph(QAState)
     g.add_node("policy_gate", policy_gate)
+    g.add_node("input_guard", input_guard)
     g.add_node("call_model", call_model)
     g.add_node("run_tools", run_tools)
     g.add_node("turn_limit", turn_limit)
     g.add_edge(START, "policy_gate")
-    g.add_conditional_edges("policy_gate", after_policy, {"call_model": "call_model", END: END})
+    g.add_conditional_edges("policy_gate", after_policy, {"input_guard": "input_guard", END: END})
+    g.add_conditional_edges("input_guard", after_guard, {"call_model": "call_model", END: END})
     g.add_conditional_edges("call_model", after_model, {"run_tools": "run_tools", END: END})
     g.add_conditional_edges("run_tools", after_tools, {"call_model": "call_model", "turn_limit": "turn_limit"})
     g.add_edge("turn_limit", END)
