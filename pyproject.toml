@@ -14,4 +14,6 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 讓直接執行 `pytest`（CI）時也能 import 專案套件 partsqa、scripts
+pythonpath = ["."]
 markers = ["realdata: 需要已清理的真實資料庫", "live: 呼叫真實 LLM API（需 API Key，會產生費用）"]
