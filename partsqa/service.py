@@ -38,7 +38,7 @@ def review_queue(s: Settings, ctx: UserCtx, store: AppStore, include_decided: bo
     # 無物料類別的項目（例如半成品之間的 BOM 循環）沒有專屬負責群組，開放所有 R4 確認
     df = df[df["commodity"].isin(ctx.commodities) | df["commodity"].fillna("").eq("")]
     dec = store.decisions()
-    df = df.assign(decision=df["review_key"].map(dec).fillna("pending"))
+    df = df.assign(decision=df["review_key"].map(lambda k: dec.get(k, "pending")))
     if not include_decided:
         df = df[df["decision"] == "pending"]
     return df.reset_index(drop=True)
