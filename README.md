@@ -36,7 +36,7 @@
 8. [本機執行](#8-本機執行)
 9. [RESTful API（FastAPI）](#9-restful-apifastapi)
 10. [部署線上 Demo](#10-部署線上-demo)
-11. [測試、CI 與 Docker](#11-測試ci-與-docker)
+11. [測試與 CI](#11-測試與-ci)
 12. [專案結構](#12-專案結構)
 13. [換成其他資料](#13-換成其他資料)
 14. [已知限制與後續規劃](#14-已知限制與後續規劃)
@@ -215,8 +215,6 @@ graph TD;
 | 品質 | Pytest、Ruff | 102 個測試（Mock LLM，不呼叫 API；API 以 FastAPI TestClient、介面以 Streamlit AppTest 測試）；程式碼風格檢查 |
 | | Playwright | 以本機 Edge 自動操作介面，產生 README 截圖 |
 | DevOps | GitHub Actions | 每次 push 執行 ruff、pytest 與資料清理冒煙測試 |
-| | Docker | Dockerfile、docker compose（非 root 使用者、健康檢查、資料唯讀掛載） |
-
 ---
 
 ## 5. 資料設計
@@ -456,7 +454,7 @@ PQA_DEMO_MODE = "1"
 
 ---
 
-## 11. 測試、CI 與 Docker
+## 11. 測試與 CI
 
 ```powershell
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
@@ -486,14 +484,6 @@ PQA_DEMO_MODE = "1"
 ```powershell
 .\.venv\Scripts\python -m scripts.capture_screenshots
 ```
-
-Docker（需先安裝 Docker Desktop 並建立 `.env`）：
-
-```powershell
-docker compose up --build
-```
-
-> Docker 設定尚未在開發環境實際執行驗證。
 
 ---
 
@@ -531,7 +521,7 @@ partsqa/
 ├─ tests/                      Pytest
 ├─ .github/workflows/ci.yml    GitHub Actions
 ├─ 資料清理說明報告.md            依實際清理結果自動產生
-└─ Dockerfile / docker-compose.yml / .env.example / requirements*.txt
+└─ .env.example / requirements*.txt
 ```
 
 ---
@@ -558,8 +548,6 @@ partsqa/
 | 自動評測以數值與關鍵字檢查，表達品質仍需人工檢視 | 加入 LLM-as-judge 評分回答品質 |
 | 稽核與帳號使用 SQLite，適合單機 | 改用 PostgreSQL 並支援多人同時寫入 |
 | 示範模式在 Streamlit Cloud 的資料不會永久保存 | 若要長期使用，可改接外部資料庫 |
-| Docker 設定未實際執行驗證 | 安裝 Docker 後補上驗證與 CI 建置 |
-
 ---
 
 ## 授權
